@@ -1,6 +1,9 @@
 #!/bin/sh
 # Copyright (C) Juewuy
 
+#定向改造：生成配置后注入性能策略
+[ -f "$CRASHDIR"/starts/tune_clash.sh ] && . "$CRASHDIR"/starts/tune_clash.sh
+
 #修饰clash配置文件
 modify_yaml() {
     ##########需要变更的配置###########
@@ -12,7 +15,7 @@ modify_yaml() {
     else
         tun='tun: {enable: false}'
     fi
-    exper='experimental: {ignore-resolve-fail: true, interface-name: en0}'
+    exper='experimental: {ignore-resolve-fail: true, auto-detect-interface: true}'
     #Meta内核专属配置
     [ "$crashcore" = 'meta' ] && {
         [ "$redir_mod" != "纯净模式" ] && [ -z "$(grep 'PROCESS' "$CRASHDIR"/yamls/*.yaml)" ] && find_process='find-process-mode: "off"'
@@ -75,8 +78,8 @@ tproxy-port: $tproxy_port
 authentication: ["$authentication"]
 allow-lan: true
 mode: Rule
-log-level: info
-ipv6: true
+log-level: ${log_level:-warning}
+ipv6: ${core_v6:-$dns_v6}
 external-controller: :$db_port
 external-ui: ui
 external-ui-url: "$external_ui_url"
@@ -86,7 +89,7 @@ $exper
 $sniffer_set
 $find_process
 routing-mark: $routing_mark
-unified-delay: true
+unified-delay: ${unified_delay:-false}
 EOF
     #读取本机hosts并生成配置文件
     if [ "$hosts_opt" != "OFF" ] && [ -z "$(grep -aE '^hosts:' "$CRASHDIR"/yamls/user.yaml 2>/dev/null)" ]; then
@@ -220,6 +223,8 @@ EOF
     done
     #合并完整配置文件
     cut -c 1- "$TMPDIR"/set.yaml $yaml_dns $yaml_hosts $yaml_user $yaml_others $yaml_add >"$TMPDIR"/config.yaml
+    #定向改造：健康检查节流(lazy+interval)注入
+    tune_clash_yaml "$TMPDIR"/config.yaml
     #测试自定义配置文件
     "$TMPDIR"/CrashCore -t -d "$BINDIR" -f "$TMPDIR"/config.yaml >/dev/null
     if [ "$?" != 0 ]; then
