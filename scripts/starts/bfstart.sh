@@ -17,6 +17,11 @@
 . "$CRASHDIR"/libs/compare.sh
 . "$CRASHDIR"/starts/check_geo.sh
 . "$CRASHDIR"/starts/check_core.sh
+#定向改造：还原持久化的订阅缓存，避免重启后机场不可达导致节点全空
+[ -f "$CRASHDIR"/libs/restore_providers.sh ] && {
+	. "$CRASHDIR"/libs/restore_providers.sh
+	restore_provider_cache
+}
 #缺省值
 [ -z "$redir_mod" ] && [ "$USER" = "root" -o "$USER" = "admin" ] && redir_mod='Redir模式'
 [ -z "$dns_mod" ] && dns_mod='redir_host'

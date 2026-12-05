@@ -16,6 +16,11 @@ fi
 echo $$ >"$PF"
 
 while :; do
-	/bin/sh "$CRASHDIR/starts/core_guard.sh" >/dev/null 2>&1
+	/bin/sh "$CRASHDIR/guard/core_guard.sh" >/dev/null 2>&1
+	# 顺带把活动订阅缓存回写到 flash，供下次重启兜底（内容不同才写）
+	if [ -f "$CRASHDIR/libs/restore_providers.sh" ]; then
+		. "$CRASHDIR/libs/restore_providers.sh"
+		save_provider_cache >/dev/null 2>&1
+	fi
 	sleep 60
 done
