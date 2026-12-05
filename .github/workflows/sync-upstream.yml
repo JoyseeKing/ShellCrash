@@ -154,6 +154,7 @@ jobs:
 
       - name: Open issue when manual attention is required
         if: |
+          github.event.inputs.dry_run != 'true' &&
           steps.check.outputs.needed == 'true' && (
             steps.merge.outputs.conflict == 'true' ||
             steps.syntax.outputs.fail == '1' ||
