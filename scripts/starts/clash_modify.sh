@@ -89,7 +89,7 @@ $exper
 $sniffer_set
 $find_process
 routing-mark: $routing_mark
-unified-delay: ${unified_delay:-false}
+unified-delay: ${unified_delay:-true}
 EOF
     #读取本机hosts并生成配置文件
     if [ "$hosts_opt" != "OFF" ] && [ -z "$(grep -aE '^hosts:' "$CRASHDIR"/yamls/user.yaml 2>/dev/null)" ]; then

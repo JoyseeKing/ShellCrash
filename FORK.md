@@ -1,0 +1,169 @@
+# ShellCrash 弱 CPU 定向优化 fork
+
+上游：[juewuy/ShellCrash](https://github.com/juewuy/ShellCrash) · 基线：`stable` @ `0b7f716`（1.9.4release）
+维护分支：**`tune/stable`**（本 fork 默认分支）
+
+针对 **双核 Cortex-A53 @1.008GHz / 395MB RAM / OpenWrt 4.4.60** 这类弱 CPU 路由器（实测机型：小米路由器，`systype=mi_snapshot`）做的定向优化。目标是在**不改变转发模式、不牺牲防泄露能力**的前提下降低 CPU 占用。
+
+---
+
+## 一、改了什么
+
+### 源码补丁（4 个文件，123 行）
+
+| 文件 | 改动 |
+|---|---|
+| `scripts/starts/tune_clash.sh` | **新增**。`tune_clash_yaml()`：在配置合并后、`CrashCore -t` 校验前，用 awk 给所有 `url-test/fallback/load-balance` 策略组注入 `lazy: true`，并把 `interval` 抬到 ≥600s。同时处理内联组 `- {name: ..., type: url-test, ...}` 与块状组两种写法。 |
+| `scripts/libs/tune_sys.sh` | **新增**。`tune_sys_cpu()`：按核数算 RPS 掩码写入所有物理网卡 `rx-*/rps_cpus`、`rps_flow_cnt=2048`、`rps_sock_flow_entries=cores*1024`；`netdev_max_backlog=1024`、`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`；给 `CrashCore` 写 `oom_score_adj=-800`。 |
+| `scripts/starts/clash_modify.sh` | 引入 `tune_clash.sh` 并在 `cut` 合并后调用；`interface-name: en0` → `auto-detect-interface: true`（原值在路由器上根本不存在）；`log-level: info` → `${log_level:-warning}`；`ipv6: true` → `${core_v6:-$dns_v6}`（跟随 DNS 开关，无全局 IPv6 时不做无谓的 AAAA 解析）；`unified-delay` 改为可配置，**默认 `true`**。 |
+| `scripts/starts/afstart.sh` | 在 `fw_start.sh` 之后后台调用 `tune_sys_cpu quiet`。 |
+
+### 存活守护（`guard/`，新增）
+
+| 文件 | 作用 |
+|---|---|
+| `guard/core_guard.sh` | 单次检查：内核缺失且有"本应运行"证据时拉起，写日志（自动裁剪 200 行） |
+| `guard/core_guard_loop.sh` | 60 秒循环，pidfile 防重复实例 |
+| `guard/coreguard.init` | procd 服务，`respawn 3600 5 0`，开机自启 |
+
+**为什么需要它**：上游自带的 `starts/start_legacy_wd.sh` 用 `mkdir "$LOCKDIR" || exit 1` 做互斥、只在正常跑到结尾才 `rm -d`。一旦被 OOM/重启/会话中断打断，锁目录永久残留，之后每分钟它自己都直接 exit —— 实测因此**宕机 20 分钟无人救活**。
+
+守护的两条让路规则（缺一就会互相破坏）：
+
+- **A. 手动操作让路**：`ps` 命中 `start.sh|bfstart.sh|afstart.sh|check_core|core_exchange|task.sh`，或存在 `Coretmp.tar.gz / Coretmp.gz / core_new / core_tmp` 中间态 → 立即退出。
+  并发跑两个 `start.sh` 会触发 `core_check` 的 `start.sh stop`、`core_webget` 失败分支的 `rm -f Coretmp.tar.gz`、`core_unzip` 的 `rm -rf CrashCore`，**把对方正在下载/解压的文件删掉**，表现为"进度 100% 却 `tar: can't open Coretmp.tar.gz` / 核心下载失败"。
+  刻意不匹配停在菜单提示符的交互进程，用户开着菜单发呆时守护仍有效。
+- **B. 共享锁**：与 `start_legacy_wd.sh` 共用 `start_shellcrash.lock`，带僵死锁回收（无持有者进程即 `rmdir`）。
+
+判定"本应运行"：`shellcrash.pid` 残留 / `.start_error` 存在 / iptables nat|mangle 里还有 shellcrash 链。用户主动 `stop` 会清掉 pid 与防火墙链，三条都不成立 → **不会把用户故意停掉的服务拽回来**。
+
+实测 `kill -9` 后 **5–44 秒**恢复（最坏约 2 分钟，取决于僵死锁回收）。
+
+### 部署脚本（`deploy/install.sh`，新增）
+
+幂等地把上述补丁 + 守护 + 配置调优装到路由器上，全部先备份。**不含任何订阅 token**，订阅地址只通过 `SUB_URL` 环境变量传入。
+
+---
+
+## 二、配置层调优（由 `deploy/install.sh` 写入）
+
+| 项 | 值 | 原因 |
+|---|---|---|
+| `dns_mod` | `mix` | 原 `route` 模式**故意**写 `fake-ip-filter: '+.*'`（全匹配）使 fake-ip 失效，导致**每个域名都真实解析**，且上游是 3 个并发加密 DNS（`https://223.5.5.5/dns-query`、`https://doh.pub/dns-query`、`tls://dns.rubyfish.cn:853`）。mix 模式下外国域走 fake-ip 完全不解析，国内域走明文 UDP。 |
+| `dns_nameserver` / `dns_resolver` | `223.5.5.5, 119.29.29.29` | 明文 UDP 比三路并发 DoH/DoT 便宜一个量级 |
+| `ipv6_dns` | `OFF` | 机器无全局 IPv6，AAAA 查询纯属浪费 |
+| `configs/fake_ip_filter.list` | 删掉裸 `*` | 裸 `*` 匹配所有域名，会让 fake-ip 彻底失效 |
+| `RULE-SET,cnip/mediaip` | 加 `,no-resolve` | 否则为匹配 IP 规则而真实解析域名，抵消 fake-ip 收益 |
+| `yamls/user.yaml` | `log-level: warning`、`unified-delay: true`、`experimental.auto-detect-interface: true` | 见下方"延迟陷阱" |
+| 策略组 | `lazy: true` + `interval ≥ 600` | 由 `tune_clash.sh` 自动注入，**订阅更新后依然生效** |
+| 信息节点排除 | `exclude-filter` 补 `traffic\|expire\|reset\|remaining\|subscribe\|official` | 上游模板只排除中文词（`剩余\|重置\|到期…`），匹配不到英文命名的 `Traffic: 49.42 GB / 400 GB`、`Expire: 2027-04-18` 这类**可连通的假节点**，会被自动选择选中 |
+
+### ⚠️ 延迟陷阱：`unified-delay` 必须为 `true`
+
+`false` 时 mihomo 的 delay **包含 TCP + TLS 握手**。trojan/anytls 这类 TLS 系协议握手要 1–2 个 RTT，冷连接下显示值虚高 4–6 倍：
+
+| 地区组 | `false` min/中位 | `true` min/中位/max |
+|---|---|---|
+| 🇸🇬 狮城 | 409 / 926 ms | **86 / 93 / 97 ms** |
+| 🇯🇵 日本 | 489 / 511 ms | **111 / 132 / 280 ms** |
+| 🇭🇰 香港 | 296 / 767 ms | **120 / 159 / 177 ms** |
+| 🇰🇷 韩国 | 757 / 840 ms | **186 / 194 / 225 ms** |
+
+不仅面板难看，还会**误导 url-test 选路**。它的 CPU 代价几乎为零（只是计时相减，不产生额外连接），所以本 fork 把默认值改回 `true`。
+
+另注：`PATCH /configs` 改 `unified-delay` **不生效**（返回成功但读回来还是旧值），必须改配置文件 + 重启。
+
+---
+
+## 三、实测效果（同一台设备）
+
+**DNS**：外国域名解析墙钟 40–90ms → **<1ms**；吞吐 15/s → **200/s**。
+
+**7890 代理满负荷压测**（Windows 侧发起，避免占用路由器 CPU 干扰测量）：
+
+| 场景 | 吞吐 | CPU（双核满=200%） |
+|---|---|---|
+| 4 worker 双目标 60s | **699.2MB / 64.4s = 86.9 Mbps 全程持续** | busy 75.7–94.4%，核心全程存活、无 OOM |
+| 6 worker 单目标前 12.2s | **104 Mbps** | busy 98.0%，双核 [99,97] ← **硬件天花板** |
+
+**CPU 成分拆解**（峰值 11.7MB/s、busy 98.7% ≈ 1.97 核）：
+
+| 成分 | 核数 | 占比 |
+|---|---|---|
+| softirq（网络软中断） | 0.75 | **38%** |
+| mihomo 内核态（socket 拷贝） | 0.47 | **24%** |
+| 其他内核 sys | 0.29 | 15% |
+| **mihomo 用户态（含 trojan 加解密）** | **0.24** | **12%** |
+| 其他用户态 | 0.09 | 5% |
+
+**结论：换协议（anytls/vless/ss）省不下多少 CPU** —— 加解密只占 12%，且 A53 的 `Features` 含 `aes pmull sha1 sha2`，AES-GCM 有硬件加速。大头是 softirq + socket 拷贝，属转发路径开销。
+
+也**不存在"TLS-in-TLS 双重加密双倍 CPU"**：内层 TLS 是客户端↔网站端到端，mihomo 只转发不解密，路由器只付外层一次加解密。
+
+---
+
+## 四、刻意**没有**做的事
+
+- **不改 `redir_mod`（保持 `Tun模式`）**。曾考虑改 `混合模式` 省掉 utun 那一跳，但：
+  - 源码事实：`fw_iptables.sh` L235 Tun→`protocol=all`、L236 混合→`protocol=udp`，即**混合模式 = TCP 走 nat REDIRECT + UDP 走 TUN，两者都覆盖**，并非"只代理 TCP"（真正只代理 TCP 的是 `Redir模式`，那个才有 UDP 泄露风险）。
+  - 但 Tun 仍更稳：① nat REDIRECT 只对 **conntrack 首包**生效，表满/驱逐时既有流可能不一致；Tun 的 mangle MARK 是**逐包无状态**。② 若 raw 表有 `NOTRACK`（部分 QoS/卸载会加），nat REDIRECT 直接失效 → TCP 直连＝真泄露。③ REDIRECT 靠 `SO_ORIGINAL_DST` 还原目的地址，对 TLS ECH/绑定源接口/hairpin 更易出问题。
+  - 对"国外封杀严格的 APP"，防泄露优先于吞吐。
+- **不开硬件卸载（ECM/NSS）**：只能加速直连转发，代理载荷必须用户态加解密、连接在用户态终结，对代理流量无效。
+- **不改 `start_old`**：`ON` 会在启动后删掉解压出的内核以省 tmpfs。改 `OFF` 对**整机重启无效**（`/tmp` 是 tmpfs，重启即清空），停机期还多占 45MB 内存，收益有限。
+
+**当前 Tun 模式防泄露实测**（LAN 客户端不显式设代理、走透明劫持）：`ip-api.com` / `api.ipify.org` / `ifconfig.me` 均返回 **HK 节点出口 IP**；`/proc/net/if_inet6` 无任何全局地址 → IPv6 泄露不可能；`shellcrash_dns` 对 LAN 的 **TCP 与 UDP 53 都 REDIRECT 到 1053**；`quic_rj` 未开启且 63/63 节点 `udp: true` → **QUIC/HTTP3 已被正确代理**。
+
+**唯一残留隐私面**（与转发模式无关）：APP 若硬编码国内 DoH（如 `223.5.5.5:443`），该查询命中 `cn_ip` 走直连，会把域名暴露给国内 resolver。属 `dns_mod`/规则层面问题。
+
+---
+
+## 五、部署
+
+```sh
+# 上传本仓库到路由器后：
+sh deploy/install.sh                       # 只装调优+守护
+SUB_URL='https://你的订阅地址' sh deploy/install.sh   # 同时换订阅
+```
+
+脚本会备份到 `$CRASHDIR/backup-tune-<时间戳>/`，重启前暂停守护避免并发互删，结束后自动校验并打印 pid / version / unified-delay / lazy 计数 / rps_cpus / oom_score_adj / 守护进程数。
+
+**回滚**：把备份目录内文件按原名拷回，再 `sh $CRASHDIR/start.sh restart`。
+守护单独停用：`touch /tmp/ShellCrash/.guard_off`（恢复：`rm -f`）。
+
+### 运维
+
+```sh
+tail -20 /userdisk/ShellCrash/configs/core_guard.log   # 守护日志
+/etc/init.d/coreguard restart                          # 重启守护
+crash                                                  # 上游菜单照常可用
+```
+
+### 已知限制
+
+- **`yamls/config.yaml` 是订阅模板**：更新订阅/换规则模板会覆盖 `no-resolve` 与信息节点排除，需重跑 `deploy/install.sh`。策略组的 `lazy`/`interval` 由 `tune_clash.sh` 在每次生成时注入，**不受影响**。
+- **升级 ShellCrash 会覆盖 `scripts/`**：需重新安装补丁（或走本 fork 的自动同步）。`guard/` 与 `/etc/init.d/coreguard` 不在上游目录内，不受升级影响。
+- **闪存放不下内核包**：可写闪存仅 16MB，而 `CrashCore.tar.gz` 17MB、解压后 45MB。同一次开机内重启不需网络；**整机重启后 tmpfs 清空必须重新下载**，下载失败即"核心下载失败 + 配置校验失败"死循环（守护会持续重试）。
+- **严禁往 `/tmp` 写大文件**：`/tmp` 是 tmpfs（193MB），直接吃内存。实测写入 52MB 即触发 OOM 杀掉内核、甚至导致设备重启。
+
+---
+
+## 六、自动同步上游
+
+`.github/workflows/sync-upstream.yml`，每天 03:17 UTC（北京时间 11:17）运行，也可手动触发。
+
+- **只跟踪 `upstream/stable`**（= 路由器实际运行的发行版），不跟踪 `dev`/`master` 的 beta。手动触发时可指定其他分支尝鲜。
+- 干净合并 + `dash -n` 语法检查通过 + **补丁钩子仍在**（`tune_clash`/`tune_sys`/`auto-detect-interface` 调用点没被上游改动冲掉）→ **自动推送**到 `tune/stable`。
+- 有冲突 / 语法失败 / 钩子丢失 → **不动维护分支**，改为开 Issue（label `upstream-sync`）列出冲突文件与处理步骤；同名 Issue 已存在则追加评论，不刷屏。
+- 绝不 force push，绝不改写历史。
+
+**启用前提**：fork 仓库的 Actions 默认关闭，需到仓库 Actions 页面点 *"I understand my workflows, go ahead and enable them"*。定时任务只从默认分支触发，本 fork 默认分支已设为 `tune/stable`。
+
+> GitHub 会在仓库 60 天无活动后自动停用定时 workflow，届时到 Actions 页面重新启用即可。
+
+---
+
+## 七、硬件上限
+
+千兆宽带跑不满是**硬件限制**，不是配置问题。双核 A53 @1GHz 做 TLS 代理的物理上限就在 **100–150 Mbps** 量级：softirq 38% + socket 拷贝 24% 已吃掉六成 CPU，而这两项无法靠换协议或调参数消除。
+
+要真正跑满千兆，只能换设备（x86 软路由 / 高性能 ARM，或支持代理流量硬件卸载的平台）。本 fork 的价值是在现有硬件上把**可用吞吐从"稍微流量一高就跑满"提升到稳定 ~87 Mbps**，并保证宕机自愈与防泄露不退化。

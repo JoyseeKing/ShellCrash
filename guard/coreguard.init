@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# CrashCore 存活守护（procd 托管，开机自启 + 异常自动重生）
+START=99
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /bin/sh /userdisk/ShellCrash/guard/core_guard_loop.sh
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}

@@ -1,0 +1,215 @@
+name: sync-upstream
+
+# 自动同步上游 juewuy/ShellCrash 的 stable 分支到本 fork 的维护分支 tune/stable。
+#
+# 设计原则（生产路由器在跑，安全第一）：
+#   - 只跟踪 upstream/stable（= 路由器实际运行的发行版），不跟踪 dev/master 的 beta。
+#   - 能干净合并 + 全部 shell 语法检查通过 → 自动推送（真正的"自动同步"）。
+#   - 有冲突或语法检查失败 → 不动维护分支，改为开 Issue 列出冲突文件，等人工处理。
+#   - 绝不 force push，绝不改写已有历史。
+#
+# 注意：fork 仓库的 Actions 默认是关闭的，需要先在仓库 Actions 页面点
+#       "I understand my workflows, go ahead and enable them"。
+#       定时任务只从默认分支触发，本 fork 的默认分支已设为 tune/stable。
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # 每天 03:17 UTC（北京时间 11:17）
+  workflow_dispatch:
+    inputs:
+      upstream_branch:
+        description: '要同步的上游分支（默认 stable；想尝鲜可填 dev/master）'
+        required: false
+        default: 'stable'
+      dry_run:
+        description: '只报告不推送'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MAINT_BRANCH: tune/stable
+      UPSTREAM_REPO: juewuy/ShellCrash
+      UPSTREAM_BRANCH: ${{ github.event.inputs.upstream_branch || 'stable' }}
+    steps:
+      - name: Checkout maintenance branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MAINT_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --tags --force
+          echo "upstream/${UPSTREAM_BRANCH} = $(git rev-parse --short upstream/${UPSTREAM_BRANCH})"
+          echo "ours                        = $(git rev-parse --short HEAD)"
+
+      - name: Decide whether an update is needed
+        id: check
+        run: |
+          BASE=$(git merge-base HEAD "upstream/${UPSTREAM_BRANCH}")
+          UP=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          echo "merge-base = ${BASE:0:7}"
+          if [ "$BASE" = "$UP" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "已是最新，无需同步。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "new_commits=$(git rev-list --count "${BASE}..${UP}")" >> "$GITHUB_OUTPUT"
+            {
+              echo "### 上游有更新"
+              echo '```'
+              git log --oneline "${BASE}..${UP}" | head -40
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Attempt merge on a scratch branch
+        id: merge
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          OURS=$(git rev-parse HEAD)
+          echo "ours_before=${OURS}" >> "$GITHUB_OUTPUT"
+          git checkout -b sync-scratch
+          if git merge --no-edit --no-ff "upstream/${UPSTREAM_BRANCH}" \
+               -m "chore(sync): merge upstream/${UPSTREAM_BRANCH} into ${MAINT_BRANCH}"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "changed_files<<EOF" >> "$GITHUB_OUTPUT"
+            git diff --name-only "${OURS}" HEAD >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          else
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt || true
+            echo "conflict_files<<EOF" >> "$GITHUB_OUTPUT"
+            cat /tmp/conflicts.txt >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+            git merge --abort
+          fi
+
+      - name: Shell syntax check (busybox ash compatible)
+        id: syntax
+        if: steps.check.outputs.needed == 'true' && steps.merge.outputs.conflict == 'false'
+        run: |
+          fail=0
+          # dash 比 bash 更接近 busybox ash，能抓出 bash-only 写法
+          for f in $(git diff --name-only "${{ steps.merge.outputs.ours_before }}" HEAD | grep -E '\.sh$' || true); do
+            [ -f "$f" ] || continue
+            if ! dash -n "$f"; then
+              echo "SYNTAX FAIL: $f"
+              fail=1
+            fi
+          done
+          # 补丁自身与守护脚本每次都查，防止上游改动破坏调用点
+          for f in scripts/starts/tune_clash.sh scripts/libs/tune_sys.sh \
+                   scripts/starts/clash_modify.sh scripts/starts/afstart.sh \
+                   guard/core_guard.sh guard/core_guard_loop.sh deploy/install.sh; do
+            [ -f "$f" ] || continue
+            dash -n "$f" || fail=1
+          done
+          echo "fail=${fail}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify patch hooks survived the merge
+        id: hooks
+        if: steps.check.outputs.needed == 'true' && steps.merge.outputs.conflict == 'false'
+        run: |
+          bad=0
+          grep -q 'tune_clash.sh'   scripts/starts/clash_modify.sh || { echo "MISSING hook: tune_clash.sh in clash_modify.sh"; bad=1; }
+          grep -q 'tune_clash_yaml' scripts/starts/clash_modify.sh || { echo "MISSING call: tune_clash_yaml"; bad=1; }
+          grep -q 'tune_sys.sh'     scripts/starts/afstart.sh      || { echo "MISSING hook: tune_sys.sh in afstart.sh"; bad=1; }
+          grep -q 'auto-detect-interface' scripts/starts/clash_modify.sh || { echo "MISSING: auto-detect-interface"; bad=1; }
+          echo "bad=${bad}" >> "$GITHUB_OUTPUT"
+
+      - name: Push (auto-sync) when everything is clean
+        if: |
+          steps.check.outputs.needed == 'true' &&
+          steps.merge.outputs.conflict == 'false' &&
+          steps.syntax.outputs.fail == '0' &&
+          steps.hooks.outputs.bad == '0' &&
+          github.event.inputs.dry_run != 'true'
+        run: |
+          git push origin "HEAD:${MAINT_BRANCH}"
+          {
+            echo "### ✅ 已自动同步"
+            echo "上游 \`${UPSTREAM_BRANCH}\` 的 ${{ steps.check.outputs.new_commits }} 个提交已合并进 \`${MAINT_BRANCH}\`。"
+            echo "语法检查与补丁钩子校验均通过。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open issue when manual attention is required
+        if: |
+          steps.check.outputs.needed == 'true' && (
+            steps.merge.outputs.conflict == 'true' ||
+            steps.syntax.outputs.fail == '1' ||
+            steps.hooks.outputs.bad == '1'
+          )
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const conflict = '${{ steps.merge.outputs.conflict }}' === 'true';
+            const syntax   = '${{ steps.syntax.outputs.fail }}' === '1';
+            const hooks    = '${{ steps.hooks.outputs.bad }}' === '1';
+            const files    = `${{ steps.merge.outputs.conflict_files }}`.trim();
+            const reasons = [];
+            if (conflict) reasons.push('合并冲突');
+            if (syntax)   reasons.push('shell 语法检查失败');
+            if (hooks)    reasons.push('补丁钩子在上游改动后丢失');
+            const title = `[sync] 上游 ${process.env.UPSTREAM_BRANCH} 更新需要人工处理：${reasons.join(' / ')}`;
+            const body = [
+              `自动同步已**停止**，维护分支 \`${process.env.MAINT_BRANCH}\` 未被修改（路由器不受影响）。`,
+              '',
+              `- 上游仓库：\`${process.env.UPSTREAM_REPO}\``,
+              `- 上游分支：\`${process.env.UPSTREAM_BRANCH}\``,
+              `- 本次新提交数：${{ steps.check.outputs.new_commits }}`,
+              `- 原因：${reasons.join('、')}`,
+              '',
+              conflict ? '#### 冲突文件\n```\n' + (files || '(见 workflow 日志)') + '\n```' : '',
+              '',
+              '#### 处理步骤',
+              '```bash',
+              'git clone -b ' + process.env.MAINT_BRANCH + ' https://github.com/' + context.repo.owner + '/' + context.repo.repo + '.git',
+              'cd ' + context.repo.repo,
+              'git remote add upstream https://github.com/' + process.env.UPSTREAM_REPO + '.git',
+              'git fetch upstream ' + process.env.UPSTREAM_BRANCH,
+              'git merge upstream/' + process.env.UPSTREAM_BRANCH,
+              '# 解决冲突后确认补丁钩子仍在：',
+              'grep -n tune_clash scripts/starts/clash_modify.sh',
+              'grep -n tune_sys   scripts/starts/afstart.sh',
+              'git commit && git push',
+              '```',
+              '',
+              `运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            ].join('\n');
+            // 避免同一天重复开 Issue
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: 'upstream-sync', per_page: 20,
+            });
+            const dup = existing.data.find(i => i.title === title);
+            if (dup) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: dup.number, body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title, body, labels: ['upstream-sync'],
+              });
+            }
