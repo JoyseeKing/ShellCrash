@@ -87,6 +87,12 @@ setcfg hc_tune ON
 setcfg hc_min 600
 setcfg cpu_tune ON
 setcfg oom_protect ON
+# 保留解压出的内核，不在启动后删除（afstart.sh:21 在 start_old=ON 时 rm 掉它）。
+# 运行中的进程仍然映射着这些页，删除在运行时并不释放内存（实测 Shmem 与
+# df /tmp 前后完全一致）；它只是逼每次重启都重新解压一遍：
+# tar 包 17MB + core_tmp 45MB 的瞬时峰值，在只有 ~28MB 可用的机器上正是 OOM 诱因。
+# 置 OFF 后重启直接复用现有内核，实测第二次 restart 17s、md5 不变、无 core_tmp 残留。
+setcfg start_old OFF
 
 # ---------- 5. user.yaml 覆盖键 ----------
 echo "== 写入 yamls/user.yaml =="
