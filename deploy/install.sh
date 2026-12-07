@@ -30,18 +30,24 @@ FILT="$CRASHDIR/configs/fake_ip_filter.list"
 PROV="$CRASHDIR/configs/providers.cfg"
 
 # ---------- 1. 备份 ----------
+# 注意设备上的实际布局是 $CRASHDIR/starts/ 与 $CRASHDIR/libs/，
+# 不是源码树里的 scripts/starts/。此前这里写成 $CRASHDIR/scripts/... ，
+# 会建出一棵没人 source 的死目录，补丁根本不生效。
 for f in "$CFG" "$YAMLS" "$USERY" "$FILT" "$PROV" \
-         "$CRASHDIR/scripts/starts/clash_modify.sh" \
-         "$CRASHDIR/scripts/starts/afstart.sh"; do
+         "$CRASHDIR/starts/clash_modify.sh" \
+         "$CRASHDIR/starts/afstart.sh" \
+         "$CRASHDIR/libs/core_tools.sh" \
+         "$CRASHDIR/start.sh"; do
 	backup "$f"
 done
 
-# ---------- 2. 源码补丁（4 个文件） ----------
+# ---------- 2. 源码补丁 ----------
 echo "== 安装源码补丁 =="
-mkdir -p "$CRASHDIR/scripts/starts" "$CRASHDIR/scripts/libs"
-for f in starts/tune_clash.sh starts/clash_modify.sh starts/afstart.sh libs/tune_sys.sh; do
+mkdir -p "$CRASHDIR/starts" "$CRASHDIR/libs"
+for f in starts/tune_clash.sh starts/clash_modify.sh starts/afstart.sh \
+         libs/tune_sys.sh libs/core_tools.sh; do
 	if [ -f "$HERE/../scripts/$f" ]; then
-		cp -f "$HERE/../scripts/$f" "$CRASHDIR/scripts/$f" && echo "  ok scripts/$f"
+		cp -f "$HERE/../scripts/$f" "$CRASHDIR/$f" && echo "  ok $f"
 	fi
 done
 
@@ -118,6 +124,31 @@ fi
 	backup "$CRASHDIR/ruleset/cn.srs"
 	rm -f "$CRASHDIR/ruleset/cn.srs" && echo "已删除无用 ruleset/cn.srs"
 }
+
+# ---------- 4b. 持久内核镜像（消除开机 17MB 下载）----------
+# 设备的 busybox xz 只有解码器（xz -d [-cf]），没有编码器，
+# 所以镜像必须在主机侧用 deploy/make-core-image.py 生成，再把
+# core-image.xz + core-image.md5 放进 $CRASHDIR/。这里只校验，不生成。
+# 打过补丁的 core_find() 会优先流式解压该镜像：不 mv、不复制进 tmp，
+# 峰值内存只有内核本身（45MB），而非 tar+内核双份（62MB）。
+echo "== 持久内核镜像 =="
+if [ -f "$CRASHDIR/core-image.xz" ]; then
+	[ -f "$TMPDIR/CrashCore" ] && md5sum "$TMPDIR/CrashCore" | cut -d' ' -f1 >"$CRASHDIR/core-image.md5"
+	# 流式校验，不落临时文件，避免 tmpfs 峰值
+	got=$(xz -dc "$CRASHDIR/core-image.xz" 2>/dev/null | md5sum | cut -d' ' -f1)
+	want=$(cat "$CRASHDIR/core-image.md5" 2>/dev/null)
+	if [ -n "$want" ] && [ "$got" = "$want" ]; then
+		echo "镜像校验通过（$got）：开机从 flash 解压，不再下载内核"
+	else
+		# 不备份：flash 余量不足，且镜像可由 make-core-image.py 重新生成
+		echo "警告：镜像与当前内核不一致（got=$got want=$want），移除以免开机回滚到旧内核"
+		rm -f "$CRASHDIR/core-image.xz" "$CRASHDIR/core-image.md5"
+	fi
+else
+	echo "未放置 core-image.xz：开机仍会联网下载内核。"
+	echo "  生成：python deploy/make-core-image.py <CrashCore 二进制>"
+	echo "  然后把 core-image.xz 与 core-image.md5 复制到 $CRASHDIR/"
+fi
 
 # ---------- 5. user.yaml 覆盖键 ----------
 echo "== 写入 yamls/user.yaml =="

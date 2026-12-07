@@ -12,6 +12,8 @@ core_unzip() { #$1:需要解压的文件 $2:目标文件名
 			[ -f "$file" ] && [ -n "$(echo $file | sed 's#.*/##' | grep -iE '(CrashCore|sing|meta|mihomo|clash|pre)')" ] && mv -f "$file" "$TMPDIR"/"$2"
 		done
 		rm -rf "$TMPDIR"/core_tmp
+	elif echo "$1" |grep -q '.xz$' ;then
+		xz -dc "$1" > "$TMPDIR"/"$2"
 	elif echo "$1" |grep -q '.gz$' ;then
 		gunzip -c "$1" > "$TMPDIR"/"$2"
 	elif echo "$1" |grep -q '.upx$' ;then
@@ -23,6 +25,20 @@ core_unzip() { #$1:需要解压的文件 $2:目标文件名
 }
 core_find(){
 	if [ ! -f "$TMPDIR"/CrashCore ];then
+		#【定向改造】优先使用 flash 上的持久内核镜像：xz 流式解压，不 mv、不复制进 tmp，
+		#  开机无需联网下载，峰值内存只有内核本身而非 tar+内核双份。
+		#  文件名故意不叫 CrashCore.*，以免被下面上游的 find/mv 逻辑搬走。
+		if [ -f "$CRASHDIR"/core-image.xz ];then
+			if xz -dc "$CRASHDIR"/core-image.xz > "$TMPDIR"/CrashCore 2>/dev/null;then
+				chmod +x "$TMPDIR"/CrashCore
+				if [ -f "$CRASHDIR"/core-image.md5 ];then
+					echo "$(cat "$CRASHDIR"/core-image.md5)  $TMPDIR/CrashCore" | md5sum -c >/dev/null 2>&1 && return 0
+				elif [ -n "$(find "$TMPDIR"/CrashCore $find_para 2>/dev/null)" ];then
+					return 0
+				fi
+			fi
+			rm -f "$TMPDIR"/CrashCore
+		fi
 		[ -n "$(find "$CRASHDIR"/CrashCore.* $find_para 2>/dev/null)" ] && [ "$CRASHDIR" != "$BINDIR" ] &&
 			mv -f "$CRASHDIR"/CrashCore.* "$BINDIR"/
 		core_dir=$(find "$BINDIR"/CrashCore.* $find_para 2>/dev/null | head -n 1)
@@ -56,6 +72,11 @@ core_check(){
 			ln -sf "$TMPDIR/CrashCore.upx" "$TMPDIR/CrashCore"
 		else
 			mv -f "$TMPDIR/core_new" "$TMPDIR/CrashCore"
+		fi
+		#【定向改造】内核已换版：持久镜像与新内核不一致时作废，避免下次开机回滚到旧内核
+		if [ -f "$CRASHDIR"/core-image.md5 ] && [ -f "$TMPDIR"/CrashCore ];then
+			[ "$(md5sum "$TMPDIR"/CrashCore | cut -d' ' -f1)" != "$(cat "$CRASHDIR"/core-image.md5)" ] &&
+				rm -f "$CRASHDIR"/core-image.xz "$CRASHDIR"/core-image.md5
 		fi
 		core_v="$v"
 		setconfig COMMAND "$COMMAND" "$CRASHDIR"/configs/command.env && . "$CRASHDIR"/configs/command.env

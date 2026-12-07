@@ -135,6 +135,9 @@ jobs:
           grep -q 'tune_clash_yaml' scripts/starts/clash_modify.sh || { echo "MISSING call: tune_clash_yaml"; bad=1; }
           grep -q 'tune_sys.sh'     scripts/starts/afstart.sh      || { echo "MISSING hook: tune_sys.sh in afstart.sh"; bad=1; }
           grep -q 'auto-detect-interface' scripts/starts/clash_modify.sh || { echo "MISSING: auto-detect-interface"; bad=1; }
+          grep -q 'core-image.xz' scripts/libs/core_tools.sh || { echo "MISSING hook: core-image.xz in core_tools.sh"; bad=1; }
+          grep -q 'core-image.md5' scripts/libs/core_tools.sh || { echo "MISSING: stale-image invalidation in core_tools.sh"; bad=1; }
+          grep -q 'start_old" = "ON" \] && rm -rf' scripts/start.sh || { echo "MISSING: start.sh stop-branch keeps core"; bad=1; }
           echo "bad=${bad}" >> "$GITHUB_OUTPUT"
 
       - name: Push (auto-sync) when everything is clean

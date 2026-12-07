@@ -9,7 +9,7 @@
 
 ## 一、改了什么
 
-### 源码补丁（4 个文件，123 行）
+### 源码补丁（6 个文件）
 
 | 文件 | 改动 |
 |---|---|
@@ -17,6 +17,8 @@
 | `scripts/libs/tune_sys.sh` | **新增**。`tune_sys_cpu()`：按核数算 RPS 掩码写入所有物理网卡 `rx-*/rps_cpus`、`rps_flow_cnt=2048`、`rps_sock_flow_entries=cores*1024`；`netdev_max_backlog=1024`、`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`；给 `CrashCore` 写 `oom_score_adj=-800`。 |
 | `scripts/starts/clash_modify.sh` | 引入 `tune_clash.sh` 并在 `cut` 合并后调用；`interface-name: en0` → `auto-detect-interface: true`（原值在路由器上根本不存在）；`log-level: info` → `${log_level:-warning}`；`ipv6: true` → `${core_v6:-$dns_v6}`（跟随 DNS 开关，无全局 IPv6 时不做无谓的 AAAA 解析）；`unified-delay` 改为可配置，**默认 `true`**。 |
 | `scripts/starts/afstart.sh` | 在 `fw_start.sh` 之后后台调用 `tune_sys_cpu quiet`。 |
+| `scripts/libs/core_tools.sh` | `core_find()` 优先使用 flash 上的持久内核镜像 `core-image.xz`：`xz -dc` **流式**解压 + `md5sum -c` 校验，不 `mv`、不复制进 tmp，开机不再联网下载内核。`core_unzip()` 增加 `.xz` 分支。`core_check()` 在换内核后作废与新内核不一致的旧镜像，防止下次开机回滚到旧版本。 |
+| `scripts/start.sh` | stop 分支的 `rm -rf "$TMPDIR"/CrashCore` 加上 `[ "$start_old" = "ON" ] &&` 条件（上游是**无条件**删除，见下）。 |
 
 ### 存活守护（`guard/`，新增）
 
@@ -125,6 +127,54 @@ sing-box 格式规则，而 `crashcore=meta`、运行配置中 `.srs|singbox` �
 **仍存在的限制**：reboot 会清空 tmpfs，tar 包也随之丢失，因此**开机仍需下载 17MB**。想把 tar 包放 flash 兜底不可行——`/userdisk` 是 ubifs，总 23852 kB、可用 **16020 kB**，而 tar 包 **16977 kB**，差约 1MB；机器上也没有其它可写的大容量文件系统。开机兜底目前靠 `restore_providers.sh`（订阅缓存）+ 守护进程重试。
 
 
+### 持久内核镜像：消除开机 17MB 下载（`core-image.xz`）
+
+保留二进制 + 删 tar 之后，**reboot 仍会下载 17MB**——tmpfs 清空，tar 本来也留不住。
+把内核压缩后常驻 flash 即可彻底免除：
+
+```sh
+# 主机侧（设备 busybox xz 只有解码器，没有编码器）
+python deploy/make-core-image.py CrashCore.bin
+# 产出 core-image.xz + core-image.md5，复制到设备 $CRASHDIR/
+```
+
+`core_find()` 开机时 `xz -dc` 流式解压到 tmp，`md5sum -c` 校验后直接用。
+
+**为什么必须是 `dict=4MiB`**：默认 `xz -9` 用 64MiB 字典，**解码**需约 65MB 内存，
+而本机只有 ~60MB 可用，会 OOM。4MiB 字典解码约 5MB。
+实测四种字典的压缩结果（47251580 B 输入）：
+
+| 变体 | 输出 | 比率 | 解码字典 |
+|---|---|---|---|
+| **dict=4MiB p9e（采用）** | **11833108 B / 11.28 MB** | **3.99x** | **4 MB** |
+| dict=8MiB p9e | 11742600 B / 11.20 MB | 4.02x | 8 MB |
+| dict=16MiB p9e | 11658484 B / 11.12 MB | 4.05x | 16 MB |
+| dict=4MiB p9e pb=0 | 12080876 B / 11.52 MB | 3.91x | 4 MB |
+
+16MiB 字典只比 4MiB 小 1.5%，却要多 4 倍解码内存——不值。
+
+**文件名故意不叫 `CrashCore.*`**：上游 `core_find()` 的兜底分支会
+`find "$CRASHDIR"/CrashCore.*` 然后 `mv` 进 tmp，叫那个名字会被搬走，持久性就没了。
+
+**实测（reboot 后）**：
+
+| | 之前 | 现在 |
+|---|---|---|
+| 开机内核下载 | 17 MB | **0** |
+| 开机日志 | `未找到【meta】核心，正在下载！` | **无此行** |
+| `解压` 计数 | >0 | **0** |
+| 强制 `core_find`（删二进制后 start） | 16~18 s | **7 s** |
+| 内核 md5 | — | `09452595d92ab406091584760a678340` 一致 |
+| flash 占用 | 6464 kB | 17628 kB（余 4968 kB） |
+
+开机日志里唯一的 `正在下载` 是 `cn_ip.txt`（中国 IP 段表，约 100KB），与内核无关。
+
+**换内核会自动作废镜像**：`core_check()` 比对 md5，不一致就删掉 `core-image.xz`/`.md5`，
+下次开机回落到正常下载流程，不会静默回滚到旧内核。
+
+**回滚**：`rm -f $CRASHDIR/core-image.xz $CRASHDIR/core-image.md5`，
+或还原 `backup-*/core_tools.sh.before-xz`。
+
 ### ⚠️ 延迟陷阱：`unified-delay` 必须为 `true`
 
 `false` 时 mihomo 的 delay **包含 TCP + TLS 握手**。trojan/anytls 这类 TLS 系协议握手要 1–2 个 RTT，冷连接下显示值虚高 4–6 倍：
@@ -208,9 +258,9 @@ crash                                                  # 上游菜单照常可�
 ### 已知限制
 
 - **`yamls/config.yaml` 是订阅模板**：更新订阅/换规则模板会覆盖 `no-resolve` 与信息节点排除，需重跑 `deploy/install.sh`。策略组的 `lazy`/`interval` 由 `tune_clash.sh` 在每次生成时注入，**不受影响**。
-- **升级 ShellCrash 会覆盖 `scripts/`**：需重新安装补丁（或走本 fork 的自动同步）。`guard/` 与 `/etc/init.d/coreguard` 不在上游目录内，不受升级影响。
-- **闪存放不下内核包**：可写闪存仅 16MB，而 `CrashCore.tar.gz` 17MB、解压后 45MB。同一次开机内重启不需网络；**整机重启后 tmpfs 清空必须重新下载**，下载失败即"核心下载失败 + 配置校验失败"死循环（守护会持续重试）。
-- **严禁往 `/tmp` 写大文件**：`/tmp` 是 tmpfs（193MB），直接吃内存。实测写入 52MB 即触发 OOM 杀掉内核、甚至导致设备重启。
+- **升级 ShellCrash 会覆盖 `starts/` 与 `libs/`**（设备上的实际布局，不是源码树的 `scripts/`）：需重新安装补丁（或走本 fork 的自动同步）。`guard/` 与 `/etc/init.d/coreguard` 不在上游目录内，不受升级影响。
+- **~~闪存放不下内核包~~ 已解决**：原始 `CrashCore.tar.gz` 17MB 放不进 16MB 可写闪存，但用 `dict=4MiB` 的 xz 重压后只有 **11.28MB**，可常驻 flash（`core-image.xz`）。**整机重启不再下载内核**，实测开机日志无 `未找到【meta】核心` 行、`解压` 计数 0。详见上文"持久内核镜像"。放置镜像后 flash 余量约 4.9MB。
+- **严禁往 `/tmp` 写大文件**：`/tmp` 是 tmpfs（193MB），直接吃内存。实测写入 52MB 即触发 OOM 杀掉内核、甚至导致设备重启。校验镜像请用流式 `xz -dc … | md5sum`，不要解压到临时文件。
 
 ---
 
