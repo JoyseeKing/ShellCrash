@@ -92,7 +92,7 @@ stop)
     fi
     killall CrashCore 2>/dev/null
     #清理缓存目录
-    rm -rf "$TMPDIR"/CrashCore
+    [ "$start_old" = "ON" ] && rm -rf "$TMPDIR"/CrashCore	#OFF时保留内核，避免每次重启重新解压
     ;;
 restart)
     $0 stop

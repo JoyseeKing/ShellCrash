@@ -59,15 +59,29 @@
 | 信息节点排除 | `exclude-filter` 补 `traffic\|expire\|reset\|remaining\|subscribe\|official` | 上游模板只排除中文词（`剩余\|重置\|到期…`），匹配不到英文命名的 `Traffic: 49.42 GB / 400 GB`、`Expire: 2027-04-18` 这类**可连通的假节点**，会被自动选择选中 |
 | `start_old` | `OFF` | 见下方"内核保留" |
 
-### 内核保留：`start_old=OFF`（零内存代价）
+### 内核保留：`start_old=OFF` + `start.sh` stop 分支修正（省 17MB 内存）
 
-`starts/afstart.sh:21`：
+**两处删除点，必须一起改，只改一处无效。**
+
+1. `starts/afstart.sh:21`（上游原有，受 `start_old` 控制）：
 
 ```sh
 [ "$start_old" = "ON" ] && [ ! -L "$TMPDIR"/CrashCore ] && rm -f "$TMPDIR"/CrashCore
 ```
 
-`ON` 时启动后删掉解压出的内核，于是**每次重启都要重新解压**：tar 包 17MB + `core_tmp/` 45MB 的瞬时峰值。在只有 ~28MB 可用的机器上，这正是重启时 OOM 的诱因。
+2. `start.sh:95`（上游**无条件**删除，本 fork 已加条件）：
+
+```sh
+# 上游
+rm -rf "$TMPDIR"/CrashCore
+# 本 fork
+[ "$start_old" = "ON" ] && rm -rf "$TMPDIR"/CrashCore
+```
+
+**为什么第 2 处是关键**：`restart` = `$0 stop` + `$0 start`，而 stop 分支无条件删掉二进制。
+于是无论 `start_old` 取何值，每次 restart 后 `check_core` 都发现内核不存在 → `core_find` → 从 tar 重新解压。
+**只把 `start_old` 改成 OFF 并不能免除重复解压**（本 fork 早期文档曾如此声称，已更正）。
+`$start_old` 在 stop 分支中可用：`start.sh:9` 已 `. libs/get_config.sh`，`:44` 也在用同一变量。
 
 关键实测：**删除在运行时并不释放内存**。进程仍然映射着那些页，tmpfs inode 直到最后一个映射关闭才回收。
 
@@ -75,12 +89,38 @@
 |---|---|---|
 | `Shmem` | 73000 kB | 72996 kB |
 | `df /tmp` Used | 72952 kB | 72948 kB |
-| `MemAvailable` | 28804 kB | **56844 kB** |
 | `/proc/<pid>/exe` | `…/CrashCore (deleted)` | `…/CrashCore` |
 
 `du -sk /tmp` 可见文件仅 26804 kB，而 `df` 已用 72952 kB——差的 46148 kB 就是**已删除但仍被映射**的内核（45MB）。所以保留它不额外占内存。
 
-第二次 restart 实测：**17s、rc=0、内核 md5 不变（`09452595…`）、无 `core_tmp` 残留、无下载日志**。
+#### 修正后：tar 包成为真冗余，可删（+17MB）
+
+stop 不再删二进制 → restart 不再触发 `core_find` → **`CrashCore.tar.gz` 在整个开机期间毫无用途**。
+上游 `core_unzip()`（`libs/core_tools.sh:5-23`）解压后只删 `core_tmp/`、不删源 tar，所以它一直白占 17MB。
+
+实测（同一开机期间连续三次 restart）：
+
+| | 修正前 | 修正后 |
+|---|---|---|
+| restart 是否重新解压 | **是**（stop 删了二进制） | **否** |
+| 删 tar 后 restart | **触发 17MB 重新下载** | **不下载、tar 不复活** |
+| `df /tmp` Used | 73004 kB | **56024 kB** |
+| `Shmem` | 73052 kB | **56072 kB** |
+| `MemAvailable` | 31292 kB | **69992 kB** |
+| 三次 restart 耗时 | 16~18s | 16.0 / 16.0 / 17.8s |
+| 日志 `下载\|解压` 计数 | >0 | **0** |
+
+内核 md5 全程不变（`09452595d92ab406091584760a678340`），`/proc/<pid>/exe` 非 deleted，
+rps=3 / xps0=1 / oom=-800 / 订阅 63 节点 / 出口 TW·Taipei 均正常。
+
+**删除 tar 的前置断言**（`drop_tar_final.sh`）：二进制存在、核心在跑、stop 修正已生效——三者缺一即拒绝删除。
+回滚：重新下载内核，或 `tar -czf /tmp/ShellCrash/CrashCore.tar.gz -C /tmp/ShellCrash CrashCore`。
+
+#### 顺带清理：`ruleset/cn.srs`（41800 B）
+
+sing-box 格式规则，而 `crashcore=meta`、运行配置中 `.srs|singbox` 引用 **0 次** → 死重，已删（备份在 `backup-20261207/cn.srs`）。
+**`geoip.db` / `geosite.db` / `Country.mmdb` 按用户要求保留**（虽然运行配置中 `GEOIP|GEOSITE` 出现 0 次，规则全走远程 mrs `RULE-SET`）。
+
 
 **仍存在的限制**：reboot 会清空 tmpfs，tar 包也随之丢失，因此**开机仍需下载 17MB**。想把 tar 包放 flash 兜底不可行——`/userdisk` 是 ubifs，总 23852 kB、可用 **16020 kB**，而 tar 包 **16977 kB**，差约 1MB；机器上也没有其它可写的大容量文件系统。开机兜底目前靠 `restore_providers.sh`（订阅缓存）+ 守护进程重试。
 
@@ -135,8 +175,8 @@
   - 源码事实：`fw_iptables.sh` L235 Tun→`protocol=all`、L236 混合→`protocol=udp`，即**混合模式 = TCP 走 nat REDIRECT + UDP 走 TUN，两者都覆盖**，并非"只代理 TCP"（真正只代理 TCP 的是 `Redir模式`，那个才有 UDP 泄露风险）。
   - 但 Tun 仍更稳：① nat REDIRECT 只对 **conntrack 首包**生效，表满/驱逐时既有流可能不一致；Tun 的 mangle MARK 是**逐包无状态**。② 若 raw 表有 `NOTRACK`（部分 QoS/卸载会加），nat REDIRECT 直接失效 → TCP 直连＝真泄露。③ REDIRECT 靠 `SO_ORIGINAL_DST` 还原目的地址，对 TLS ECH/绑定源接口/hairpin 更易出问题。
   - 对"国外封杀严格的 APP"，防泄露优先于吞吐。
-- **不开硬件卸载（ECM/NSS）**：只能加速直连转发，代理载荷必须用户态加解密、连接在用户态终结，对代理流量无效。
-- **`start_old` 改为 `OFF`**（原判断已更正）：先前认为"停机期多占 45MB 内存、收益有限"，实测不成立——运行中的进程仍映射着被删除的内核页，`Shmem` 与 `df /tmp` 在 ON/OFF 下完全一致，保留文件**零额外内存代价**；而 ON 会逼每次重启重新解压（tar 17MB + core_tmp 45MB 瞬时峰值），正是低内存机器重启 OOM 的诱因。详见上方"内核保留"。注意 reboot 仍会清空 tmpfs，开机仍需下载，这一项 OFF 解决不了。
+- **不开硬件卸载（ECM/NSS）**：实测**在本机根本装不上**——`ecm.ko` 缺 `sfe_drv_*` 符号，而 `shortcut-fe-drv.ko` 又反过来缺 `sfe_ipv4_recv` 等（循环依赖）；按 fe→drv 顺序补加载时 `insmod shortcut-fe-drv.ko` **直接触发内核重启**。厂商把 `/etc/init.d/qca-nss-ecm` 的 shebang 写成 `#!/bin/sh  /etc/rc.common`（**两个空格**）使其静默失效，是刻意的。且即便可用，它也只能加速直连转发，代理载荷必须用户态加解密、连接在用户态终结（`utun` 无硬件端口），对代理吞吐无效。
+- **`start_old=OFF` + `start.sh:95` stop 分支加条件 + 删除冗余 tar**（两次更正后的最终结论）：① 先前认为"停机期多占 45MB 内存"——不成立，运行中进程仍映射被删页，`Shmem`/`df` 在 ON/OFF 下一致，保留零代价。② 随后认为"OFF 即可免除每次重启重新解压"——**也不成立**，因为 `start.sh:95` 的 stop 分支**无条件**删二进制，restart 必然重新解压；只改 OFF 无效。必须同时给 stop 分支加 `[ "$start_old" = "ON" ] &&` 条件。两处都改后，tar 包才真正成为冗余，删掉净省 **17MB**（`df /tmp` 73004→56024 kB）。详见上方"内核保留"。注意 reboot 仍清空 tmpfs，开机仍需下载 17MB，这一项解决不了。
 
 **当前 Tun 模式防泄露实测**（LAN 客户端不显式设代理、走透明劫持）：`ip-api.com` / `api.ipify.org` / `ifconfig.me` 均返回 **HK 节点出口 IP**；`/proc/net/if_inet6` 无任何全局地址 → IPv6 泄露不可能；`shellcrash_dns` 对 LAN 的 **TCP 与 UDP 53 都 REDIRECT 到 1053**；`quic_rj` 未开启且 63/63 节点 `udp: true` → **QUIC/HTTP3 已被正确代理**。
 

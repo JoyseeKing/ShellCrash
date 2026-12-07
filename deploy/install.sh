@@ -87,12 +87,37 @@ setcfg hc_tune ON
 setcfg hc_min 600
 setcfg cpu_tune ON
 setcfg oom_protect ON
-# 保留解压出的内核，不在启动后删除（afstart.sh:21 在 start_old=ON 时 rm 掉它）。
-# 运行中的进程仍然映射着这些页，删除在运行时并不释放内存（实测 Shmem 与
-# df /tmp 前后完全一致）；它只是逼每次重启都重新解压一遍：
-# tar 包 17MB + core_tmp 45MB 的瞬时峰值，在只有 ~28MB 可用的机器上正是 OOM 诱因。
-# 置 OFF 后重启直接复用现有内核，实测第二次 restart 17s、md5 不变、无 core_tmp 残留。
+# 保留解压出的内核。注意有两处删除点，必须一起改：
+#   ① starts/afstart.sh:21 —— 上游已受 start_old 控制，置 OFF 即可。
+#   ② start.sh:95（stop 分支）—— 上游【无条件】rm 掉二进制。restart = stop + start，
+#      所以只改 start_old 无效：每次 restart 仍会重新解压。必须给它加同样的条件。
+# 另：删除在运行时并不释放内存（进程仍映射被删页，实测 Shmem 与 df /tmp 前后一致），
+# 所以保留二进制是零内存代价的。
 setcfg start_old OFF
+
+echo "== 修正 start.sh stop 分支（保留内核）=="
+backup "$CRASHDIR/start.sh"
+if grep -q '^    rm -rf "\$TMPDIR"/CrashCore$' "$CRASHDIR/start.sh"; then
+	sed -i 's|^    rm -rf "\$TMPDIR"/CrashCore$|    [ "$start_old" = "ON" ] \&\& rm -rf "$TMPDIR"/CrashCore\t#OFF时保留内核，避免每次重启重新解压|' "$CRASHDIR/start.sh"
+	sh -n "$CRASHDIR/start.sh" || { echo "start.sh 语法校验失败，已回滚"; cp -f "$BK/start.sh" "$CRASHDIR/start.sh"; }
+fi
+
+# 两处都改好后，tar 包在整个开机期间不再被用到（core_find 只在二进制缺失时触发），
+# 而上游 core_unzip 解压后不删源 tar，于是它白占 17MB。删掉它。
+# 前置断言：二进制存在 + 核心在跑 + stop 修正已生效，缺一即跳过。
+echo "== 清理冗余内核压缩包与无用规则 =="
+if [ -f "$TMPDIR/CrashCore" ] && [ -n "$(pidof CrashCore)" ] &&
+	grep -q 'start_old" = "ON" \] && rm -rf' "$CRASHDIR/start.sh"; then
+	rm -f "$TMPDIR/CrashCore.tar.gz" && echo "已删除冗余 CrashCore.tar.gz（省 17MB 内存）"
+else
+	echo "跳过 tar 清理：前置条件不满足"
+fi
+# sing-box 格式规则，meta 内核用不到（配置中 .srs 引用 0 次）。
+# geoip.db / geosite.db / Country.mmdb 保留，不删。
+[ -f "$CRASHDIR/ruleset/cn.srs" ] && {
+	backup "$CRASHDIR/ruleset/cn.srs"
+	rm -f "$CRASHDIR/ruleset/cn.srs" && echo "已删除无用 ruleset/cn.srs"
+}
 
 # ---------- 5. user.yaml 覆盖键 ----------
 echo "== 写入 yamls/user.yaml =="
